@@ -1,4 +1,4 @@
-import makeWASocket, { useMultiFileAuthState, Browsers, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion } from "@whiskeysockets/baileys";
+import makeWASocket, { useMultiFileAuthState, Browsers, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, fetchLatestWaWebVersion } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 import express from "express";
 import cors from "cors";
@@ -154,11 +154,75 @@ app.post('/send', async (req, res) => {
 app.listen(port, () => console.log("📡 Servidor QR en puerto " + port));
 
 
+function parseWhatsAppVersionString(rawVersion) {
+  const match = String(rawVersion || "").trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [
+    Number.parseInt(match[1], 10),
+    Number.parseInt(match[2], 10),
+    Number.parseInt(match[3], 10)
+  ];
+}
+
+async function fetchWppConnectWaVersion() {
+  const response = await fetch(
+    "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json",
+    { signal: AbortSignal.timeout(8000) }
+  );
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const payload = await response.json();
+  const parsed = parseWhatsAppVersionString(payload?.currentVersion);
+  if (!parsed) {
+    throw new Error("Formato de currentVersion no reconocido");
+  }
+  return parsed;
+}
+
+async function resolveWhatsAppWebVersion() {
+  try {
+    const waWebResult = await fetchLatestWaWebVersion();
+    if (Array.isArray(waWebResult?.version) && waWebResult.version.length === 3 && waWebResult.isLatest) {
+      return {
+        version: waWebResult.version,
+        isLatest: true,
+        source: "WHATSAPP_WEB"
+      };
+    }
+    console.warn(
+      "[WHATSAPP] No se pudo obtener version directa desde web.whatsapp.com:",
+      waWebResult?.error?.message || "respuesta sin client_revision"
+    );
+  } catch (err) {
+    console.warn("[WHATSAPP] No se pudo consultar la version directa de WhatsApp Web:", err?.message || err);
+  }
+
+  try {
+    const wppVersion = await fetchWppConnectWaVersion();
+    return {
+      version: wppVersion,
+      isLatest: true,
+      source: "WPPCONNECT_WA_VERSION"
+    };
+  } catch (err) {
+    console.warn("[WHATSAPP] No se pudo consultar wppconnect wa-version:", err?.message || err);
+  }
+
+  const baileysResult = await fetchLatestBaileysVersion();
+  return {
+    version: baileysResult.version,
+    isLatest: Boolean(baileysResult.isLatest),
+    source: "BAILEYS_FALLBACK"
+  };
+}
+
+
 // --- CONEXIÓN A WHATSAPP ---
 export async function connectToWhatsApp() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-  const { version, isLatest } = await fetchLatestBaileysVersion();
-  console.log(`Usando versión de WA v${version.join('.')}, isLatest:${isLatest}`);
+  const { version, isLatest, source } = await resolveWhatsAppWebVersion();
+  console.log(`Usando versión de WA v${version.join('.')}, fuente: ${source}, isLatest:${isLatest}`);
   sock = makeWASocket({
     auth: state,
     printQRInTerminal: false,
