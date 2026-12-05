@@ -16,7 +16,7 @@ import { remplazarEtiquetas, fetchPlatformTemplate } from "./waTemplate.js"
 const port = process.env.PORT || 3000;
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "15mb" }));
 
 
 let qrCodeBase64 = "";
@@ -124,31 +124,50 @@ app.get("/save-session", async (req, res) => {
   }
 });
 
-app.post('/send', async (req, res) => {
-  var responseObject = {
-    noError: true
+function buildImageContent(imagen, mimetype) {
+  if (typeof imagen !== "string") throw new Error("Formato de imagen no v?lido");
+  const value = imagen.trim();
+  if (!value) throw new Error("Imagen vac?a");
+
+  if (/^https?:\/\//i.test(value)) {
+    return { image: { url: value }, ...(mimetype ? { mimetype } : {}) };
   }
+
+  const dataUrlMatch = value.match(/^data:([^;]+);base64,(.+)$/);
+  if (dataUrlMatch) {
+    return {
+      image: Buffer.from(dataUrlMatch[2], "base64"),
+      mimetype: mimetype || dataUrlMatch[1],
+    };
+  }
+
+  return {
+    image: Buffer.from(value, "base64"),
+    mimetype: mimetype || "image/jpeg",
+  };
+}
+
+app.post('/send', async (req, res) => {
+  const responseObject = { noError: true };
 
   try {
-    const { numero, mensaje } = req.body;
+    const { numero, mensaje, imagen, mimetype } = req.body || {};
 
-    if (!numero || !mensaje) {
-      return res.status(400).json({ error: 'Faltan parámetros: numero o mensaje' });
+    const hasMensaje = typeof mensaje === "string" && mensaje.length > 0;
+    const hasImagen = typeof imagen === "string" && imagen.trim().length > 0;
+
+    if (!numero || (!hasMensaje && !hasImagen)) {
+      return res.status(400).json({ noError: false, errorMessage: "Faltan par?metros: numero y (mensaje o imagen)" });
     }
 
-    const resultado = await sendMessage(numero, mensaje);
+    const resultado = await sendMessage(String(numero), { mensaje, imagen, mimetype });
     responseObject.waResponse = resultado;
-
+    return res.json(responseObject);
   } catch (error) {
     responseObject.noError = false;
-    responseObject.errorMessage = error.message
-  } finally {
-    res.json(responseObject);
-
+    responseObject.errorMessage = error.message;
+    return res.status(500).json(responseObject);
   }
-
-
-
 });
 
 app.listen(port, () => console.log("📡 Servidor QR en puerto " + port));
@@ -686,11 +705,30 @@ export async function connectToWhatsApp() {
 
 
 // --- ENVIAR MENSAJE ---
-export async function sendMessage(numeroConPrefijo, texto) {
-  if (!sock) throw new Error("❌ No conectado");
-  const jid = numeroConPrefijo.replace(/^\+/, "") + "@s.whatsapp.net";
-  var resWa = await sock.sendMessage(jid, { text: texto })
-  console.log(`📤 Mensaje enviado a ${numeroConPrefijo}`);
+export async function sendMessage(numeroConPrefijo, textoOrOptions) {
+  if (!sock) throw new Error("No conectado");
+  const jid = String(numeroConPrefijo).replace(/^\+/, "") + "@s.whatsapp.net";
+
+  let payload;
+  if (typeof textoOrOptions === "string") {
+    payload = { text: textoOrOptions };
+  } else {
+    const { mensaje, imagen, mimetype } = textoOrOptions || {};
+    const hasMensaje = typeof mensaje === "string" && mensaje.length > 0;
+    const hasImagen = typeof imagen === "string" && imagen.trim().length > 0;
+
+    if (hasImagen) {
+      payload = buildImageContent(imagen, mimetype);
+      if (hasMensaje) payload.caption = mensaje;
+    } else if (hasMensaje) {
+      payload = { text: mensaje };
+    } else {
+      throw new Error("Debes enviar 'mensaje', 'imagen' o ambos");
+    }
+  }
+
+  var resWa = await sock.sendMessage(jid, payload);
+  console.log(`Mensaje enviado a ${numeroConPrefijo}`);
   return resWa;
 }
 
