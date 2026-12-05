@@ -223,10 +223,18 @@ export async function connectToWhatsApp() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
   const { version, isLatest, source } = await resolveWhatsAppWebVersion();
   console.log(`Usando versión de WA v${version.join('.')}, fuente: ${source}, isLatest:${isLatest}`);
+  // Punto 1: cerrar/limpiar socket anterior para evitar sockets y listeners duplicados
+  const previousSock = sock;
+  if (previousSock) {
+    try { previousSock.ev.removeAllListeners(); } catch (e) { console.error("Error limpiando listeners del socket anterior:", e?.message || e); }
+    try { previousSock.end(undefined); } catch (e) { /* socket ya cerrado */ }
+    try { previousSock.ws?.close(); } catch (e) { /* noop */ }
+  }
+
   sock = makeWASocket({
     auth: state,
     printQRInTerminal: false,
-    browser: Browsers.windows("Browser"),
+    browser: Browsers.ubuntu("Chrome"),
     markOnlineOnConnect: false,
     version,
     syncFullHistory: false
@@ -234,6 +242,7 @@ export async function connectToWhatsApp() {
 
   sock.ev.on("creds.update", saveCreds);
 
+  const currentSock = sock;
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr, pairingCode: code } = update;
 
@@ -289,6 +298,10 @@ export async function connectToWhatsApp() {
 
     // Desconectado
     if (connection === "close") {
+      if (currentSock !== sock) {
+        console.log("Cierre de socket anterior ignorado (socket reemplazado).");
+        return;
+      }
       if (backupTimer) clearTimeout(backupTimer);
       lastTimeConected = null;
       isBackingUp = false;
