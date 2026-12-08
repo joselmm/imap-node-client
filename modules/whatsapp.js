@@ -6,6 +6,7 @@ import fs from "fs";
 import path from "path";
 import { uploadFolderZipToGAS } from "../compress-sessions.js";
 import { consultarCodigo, obtenerNumeroLocal, limpiarNumero } from "./consultarCodigo.js";
+import { attachStatusStanzaAckHandler, formatBaileysLogEntry } from "./whatsapp-incoming.js";
 
 import { generatePassword, procesarCalculo, procesarPago } from "./utils.js"
 import { asignarPlataformas, queryData, updatePlatforms } from "./platformFunctions.js"
@@ -22,6 +23,7 @@ app.use(express.json({ limit: "15mb" }));
 let qrCodeBase64 = "";
 let pairingCode = "";
 let sock = null;
+let detachStatusAckHandler = () => {};
 let codeModoAdmin = false;
 let emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/
 const CONTACT_ESPOSA = "3227715717";
@@ -35,6 +37,29 @@ let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 10;
 const AUTH_FOLDER = "./auth_info";
 const netflixHouseHoldPath = "./netflix_house.html"
+const WHATSAPP_CONNECT_TIMEOUT_MS = Number(process.env.WHATSAPP_CONNECT_TIMEOUT_MS || 60_000);
+
+// Evita que Baileys imprima objetos criptográficos completos al rotar claves,
+// pero conserva avisos y errores resumidos para diagnosticar descifrado o stream.
+const baileysLogger = {
+  level: "warn",
+  trace() {},
+  debug() {},
+  info() {},
+  warn(...args) {
+    const summary = formatBaileysLogEntry(args);
+    if (summary) console.warn(`[WHATSAPP][BAILEYS] ${summary}`);
+  },
+  error(...args) {
+    const summary = formatBaileysLogEntry(args);
+    if (summary) console.error(`[WHATSAPP][BAILEYS] ${summary}`);
+  },
+  fatal(...args) {
+    const summary = formatBaileysLogEntry(args);
+    if (summary) console.error(`[WHATSAPP][BAILEYS][FATAL] ${summary}`);
+  },
+  child() { return this; }
+};
 
 function isAuthorized(remoteJid, rawSenderContact, isMe) {
   if (isMe) return true;
@@ -245,6 +270,8 @@ export async function connectToWhatsApp() {
   // Punto 1: cerrar/limpiar socket anterior para evitar sockets y listeners duplicados
   const previousSock = sock;
   if (previousSock) {
+    try { detachStatusAckHandler(); } catch (e) { /* noop */ }
+    detachStatusAckHandler = () => {};
     try { previousSock.ev.removeAllListeners(); } catch (e) { console.error("Error limpiando listeners del socket anterior:", e?.message || e); }
     try { previousSock.end(undefined); } catch (e) { /* socket ya cerrado */ }
     try { previousSock.ws?.close(); } catch (e) { /* noop */ }
@@ -252,9 +279,12 @@ export async function connectToWhatsApp() {
 
   sock = makeWASocket({
     auth: state,
+    logger: baileysLogger,
     printQRInTerminal: false,
     browser: Browsers.ubuntu("Chrome"),
+    connectTimeoutMs: WHATSAPP_CONNECT_TIMEOUT_MS,
     markOnlineOnConnect: false,
+    shouldIgnoreJid: (jid) => jid === "status@broadcast",
     version,
     syncFullHistory: false
   });
@@ -262,6 +292,21 @@ export async function connectToWhatsApp() {
   sock.ev.on("creds.update", saveCreds);
 
   const currentSock = sock;
+
+  let loggedFirstStatusAck = false;
+  detachStatusAckHandler = attachStatusStanzaAckHandler(currentSock, {
+    isActive: () => currentSock === sock,
+    onAck: () => {
+      if (!loggedFirstStatusAck) {
+        loggedFirstStatusAck = true;
+        console.log("✅ Confirmación automática de stanzas <status> activa (fix Baileys #2858)");
+      }
+    },
+    onError: (err) => {
+      console.warn("⚠️ No se pudo confirmar stanza <status>:", err?.message || err);
+    }
+  });
+
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr, pairingCode: code } = update;
 
@@ -321,6 +366,8 @@ export async function connectToWhatsApp() {
         console.log("Cierre de socket anterior ignorado (socket reemplazado).");
         return;
       }
+      try { detachStatusAckHandler(); } catch (e) { /* noop */ }
+      detachStatusAckHandler = () => {};
       if (backupTimer) clearTimeout(backupTimer);
       lastTimeConected = null;
       isBackingUp = false;
